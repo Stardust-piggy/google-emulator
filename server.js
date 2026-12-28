@@ -17,22 +17,67 @@ let browserPromise = puppeteer.launch({
 });
 
 const VIEW_W = 1280, VIEW_H = 720;
-const OUT_W = 768, OUT_H = 432; // Locked crisp HD — never switches to low-res
+const OUT_W = 768, OUT_H = 432;
 
-// Map<userId, { page, cdp, ringBuffer, lastFrame, frameId, lastActive }>
+// Map<userId, { page, cdp, prevRaw, ringBuffer, hasFull, lastActive }>
 const sessions = new Map();
 
-async function captureFrame(session) {
-  try {
-    if (!session.page || session.page.isClosed()) return;
-    const jpgBuf = await session.page.screenshot({ type: "jpeg", quality: 70 });
-    const rawRgba = await sharp(jpgBuf).resize(OUT_W, OUT_H, { fit: "fill" }).ensureAlpha().raw().toBuffer();
-    session.frameId += 1;
-    const frameObj = { id: session.frameId, w: OUT_W, h: OUT_H, data: rawRgba.toString("base64") };
-    session.lastFrame = frameObj;
-    session.ringBuffer.push(frameObj);
-    if (session.ringBuffer.length > 4) session.ringBuffer.shift();
-  } catch (_) {}
+// Finds the tightest rectangle of pixels that changed since prevRaw
+function computeDirtyPatch(prevBuf, currBuf, w, h) {
+  if (!prevBuf || prevBuf.length !== currBuf.length) {
+    return { x: 0, y: 0, w, h, data: currBuf.toString("base64") };
+  }
+
+  let minX = w, minY = h, maxX = -1, maxY = -1;
+  // Scan in 4px strides for ultra-fast diffing on 0.1 CPU
+  for (let y = 0; y < h; y += 2) {
+    const rowOff = y * w * 4;
+    for (let x = 0; x < w; x += 4) {
+      const i = rowOff + x * 4;
+      if (
+        Math.abs(currBuf[i] - prevBuf[i]) > 6 ||
+        Math.abs(currBuf[i + 1] - prevBuf[i + 1]) > 6 ||
+        Math.abs(currBuf[i + 2] - prevBuf[i + 2]) > 6
+      ) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX < 0) return null; // Identical frame — 0 bytes sent!
+
+  // Pad bounding box by 6px to cover stride edges cleanly
+  minX = Math.max(0, minX - 6);
+  minY = Math.max(0, minY - 6);
+  maxX = Math.min(w - 1, maxX + 6);
+  maxY = Math.min(h - 1, maxY + 6);
+
+  const pw = maxX - minX + 1;
+  const ph = maxY - minY + 1;
+  const patch = Buffer.allocUnsafe(pw * ph * 4);
+
+  for (let row = 0; row < ph; row++) {
+    const srcStart = ((minY + row) * w + minX) * 4;
+    currBuf.copy(patch, row * pw * 4, srcStart, srcStart + pw * 4);
+  }
+
+  return { x: minX, y: minY, w: pw, h: ph, data: patch.toString("base64") };
+}
+
+async function pushFrame(session, rawRgba, forceFull = false) {
+  const patch = forceFull
+    ? { x: 0, y: 0, w: OUT_W, h: OUT_H, data: rawRgba.toString("base64") }
+    : computeDirtyPatch(session.prevRaw, rawRgba, OUT_W, OUT_H);
+
+  session.prevRaw = rawRgba;
+  if (!patch) return;
+
+  session.hasFull = true;
+  session.ringBuffer.push(patch);
+  if (session.ringBuffer.length > 8) session.ringBuffer.shift();
 }
 
 async function getSession(uid) {
@@ -62,7 +107,7 @@ async function getSession(uid) {
   await page.setViewport({ width: VIEW_W, height: VIEW_H });
 
   const cdp = await page.target().createCDPSession();
-  const session = { page, cdp, ringBuffer: [], lastFrame: null, frameId: 0, lastActive: Date.now() };
+  const session = { page, cdp, prevRaw: null, ringBuffer: [], hasFull: false, lastActive: Date.now() };
   sessions.set(uid, session);
 
   await cdp.send("Page.startScreencast", {
@@ -82,16 +127,14 @@ async function getSession(uid) {
         .raw()
         .toBuffer();
 
-      session.frameId += 1;
-      const frameObj = { id: session.frameId, w: OUT_W, h: OUT_H, data: rawRgba.toString("base64") };
-      session.lastFrame = frameObj;
-      session.ringBuffer.push(frameObj);
-      if (session.ringBuffer.length > 4) session.ringBuffer.shift();
+      await pushFrame(session, rawRgba, !session.hasFull);
     } catch (_) {}
   });
 
   await page.goto("https://google.com", { waitUntil: "domcontentloaded" }).catch(() => {});
-  await captureFrame(session);
+  const jpgBuf = await page.screenshot({ type: "jpeg", quality: 68 });
+  const rawRgba = await sharp(jpgBuf).resize(OUT_W, OUT_H, { fit: "fill" }).ensureAlpha().raw().toBuffer();
+  await pushFrame(session, rawRgba, true);
   return session;
 }
 
@@ -105,15 +148,24 @@ setInterval(async () => {
   }
 }, 30 * 1000);
 
-app.get("/", (req, res) => res.send("Roblox HD Cloud Browser Online"));
+app.get("/", (req, res) => res.send("Roblox Dirty-Rect Delta Stream Online"));
 
 app.get("/frames", async (req, res) => {
   const uid = String(req.query.uid || "default");
+  const full = req.query.full === "1";
   const s = await getSession(uid);
 
-  if (!s.lastFrame) await captureFrame(s);
+  if (full && s.prevRaw) {
+    return res.json({
+      w: OUT_W,
+      h: OUT_H,
+      url: s.page.url(),
+      patches: [{ x: 0, y: 0, w: OUT_W, h: OUT_H, data: s.prevRaw.toString("base64") }],
+    });
+  }
+
   const batch = s.ringBuffer.splice(0, s.ringBuffer.length);
-  res.json({ url: s.page.url(), frames: batch });
+  res.json({ w: OUT_W, h: OUT_H, url: s.page.url(), patches: batch });
 });
 
 app.post("/input", async (req, res) => {
@@ -139,6 +191,11 @@ app.post("/input", async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+const PORT = process.env.PORT || 10000;
+app.listen(PORT, () => console.log(`Dirty-Rect HD Stream running on port ${PORT}`));
+
 });
 
 const PORT = process.env.PORT || 10000;
