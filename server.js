@@ -1,0 +1,99 @@
+﻿const express = require("express");
+const sharp = require("sharp");
+const puppeteer = require("puppeteer");
+const app = express();
+app.use(express.json());
+
+let browserPromise = puppeteer.launch({
+  executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
+  args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--no-first-run", "--disable-blink-features=AutomationControlled"],
+});
+
+const VIEW_W = 1280, VIEW_H = 720, OUT_W = 854, OUT_H = 480;
+const sessions = new Map();
+
+async function getSession(uid) {
+  let s = sessions.get(uid);
+  if (s && s.page && !s.page.isClosed()) { s.lastActive = Date.now(); return s; }
+  if (sessions.size >= 4) {
+    let oldestUid = null, oldestTime = Infinity;
+    for (const [k, v] of sessions.entries()) {
+      if (v.lastActive < oldestTime) { oldestTime = v.lastActive; oldestUid = k; }
+    }
+    if (oldestUid) {
+      const old = sessions.get(oldestUid);
+      if (old && old.page && !old.page.isClosed()) await old.page.close().catch(() => {});
+      sessions.delete(oldestUid);
+    }
+  }
+  const browser = await browserPromise;
+  const page = await browser.newPage();
+  await page.setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+  await page.setViewport({ width: VIEW_W, height: VIEW_H });
+  const cdp = await page.target().createCDPSession();
+  const session = { page, cdp, latestFrame: null, frameId: 0, lastActive: Date.now() };
+  sessions.set(uid, session);
+
+  await cdp.send("Page.startScreencast", { format: "jpeg", quality: 65, maxWidth: OUT_W, maxHeight: OUT_H, everyNthFrame: 1 });
+  cdp.on("Page.screencastFrame", async (event) => {
+    try {
+      await cdp.send("Page.screencastFrameAck", { sessionId: event.sessionId });
+      const rawRgba = await sharp(Buffer.from(event.data, "base64")).resize(OUT_W, OUT_H, { fit: "fill" }).ensureAlpha().raw().toBuffer();
+      session.frameId += 1;
+      session.latestFrame = { id: session.frameId, w: OUT_W, h: OUT_H, data: rawRgba.toString("base64"), url: page.url() };
+    } catch (_) {}
+  });
+  await page.goto("https://google.com", { waitUntil: "domcontentloaded" }).catch(() => {});
+  return session;
+}
+
+setInterval(async () => {
+  const now = Date.now();
+  for (const [uid, s] of sessions.entries()) {
+    if (now - s.lastActive > 3 * 60 * 1000) {
+      if (s.page && !s.page.isClosed()) await s.page.close().catch(() => {});
+      sessions.delete(uid);
+    }
+  }
+}, 30 * 1000);
+
+app.get("/", (req, res) => res.send("Roblox Cloud Browser Online"));
+
+app.get("/frame", async (req, res) => {
+  const uid = String(req.query.uid || "default");
+  const lastId = parseInt(req.query.lastId) || 0;
+  const s = await getSession(uid);
+  if (!s.latestFrame) {
+    try {
+      const jpgBuf = await s.page.screenshot({ type: "jpeg", quality: 65 });
+      const rawRgba = await sharp(jpgBuf).resize(OUT_W, OUT_H, { fit: "fill" }).ensureAlpha().raw().toBuffer();
+      s.frameId += 1;
+      s.latestFrame = { id: s.frameId, w: OUT_W, h: OUT_H, data: rawRgba.toString("base64"), url: s.page.url() };
+    } catch (err) { return res.status(500).json({ error: err.message }); }
+  }
+  if (s.latestFrame.id === lastId) return res.json({ unchanged: true, id: lastId, url: s.latestFrame.url });
+  res.json(s.latestFrame);
+});
+
+app.post("/input", async (req, res) => {
+  try {
+    const { uid = "default", action, url, x, y, deltaY, text, key } = req.body;
+    const s = await getSession(String(uid));
+    if (action === "goto" && url) await s.page.goto(url, { waitUntil: "domcontentloaded", timeout: 10000 }).catch(() => {});
+    else if (action === "back") await s.page.goBack({ waitUntil: "domcontentloaded", timeout: 6000 }).catch(() => {});
+    else if (action === "click" && typeof x === "number" && typeof y === "number") {
+      const px = Math.round(x * VIEW_W), py = Math.round(y * VIEW_H);
+      await s.page.mouse.move(px, py); await s.page.mouse.click(px, py);
+    } else if (action === "scroll" && typeof deltaY === "number") await s.page.mouse.wheel({ deltaY });
+    else if (action === "type" && typeof text === "string") await s.page.keyboard.type(text, { delay: 10 });
+    else if (action === "key" && typeof key === "string") await s.page.keyboard.press(key);
+    else if (action === "close") {
+      if (s.page && !s.page.isClosed()) await s.page.close().catch(() => {});
+      sessions.delete(String(uid));
+    }
+    res.json({ ok: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+const PORT = process.env.PORT || 10000;
+app.listen(PORT, () => console.log(`Cloud Browser running on port ${PORT}`));
