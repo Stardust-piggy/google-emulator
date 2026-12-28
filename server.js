@@ -195,8 +195,3 @@ app.post("/input", async (req, res) => {
 
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, () => console.log(`Dirty-Rect HD Stream running on port ${PORT}`));
-
-});
-
-const PORT = process.env.PORT || 10000;
-app.listen(PORT, () => console.log(`HD Cloud Browser running on port ${PORT}`));
