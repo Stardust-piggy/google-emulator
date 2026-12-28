@@ -16,23 +16,22 @@ let browserPromise = puppeteer.launch({
   ],
 });
 
-const VIEW_W = 1024, VIEW_H = 576;
-const HD_W = 640, HD_H = 360;
-const FAST_W = 384, FAST_H = 216;
+const VIEW_W = 1280, VIEW_H = 720;
+const OUT_W = 768, OUT_H = 432; // Locked crisp HD — never switches to low-res
 
-// Map<userId, { page, cdp, ringBuffer, lastFrame, frameId, lastActive, settleTimer }>
+// Map<userId, { page, cdp, ringBuffer, lastFrame, frameId, lastActive }>
 const sessions = new Map();
 
-async function captureSharpFrame(session) {
+async function captureFrame(session) {
   try {
     if (!session.page || session.page.isClosed()) return;
-    const jpgBuf = await session.page.screenshot({ type: "jpeg", quality: 72 });
-    const rawRgba = await sharp(jpgBuf).resize(HD_W, HD_H, { fit: "fill" }).ensureAlpha().raw().toBuffer();
+    const jpgBuf = await session.page.screenshot({ type: "jpeg", quality: 70 });
+    const rawRgba = await sharp(jpgBuf).resize(OUT_W, OUT_H, { fit: "fill" }).ensureAlpha().raw().toBuffer();
     session.frameId += 1;
-    const frameObj = { id: session.frameId, w: HD_W, h: HD_H, data: rawRgba.toString("base64") };
+    const frameObj = { id: session.frameId, w: OUT_W, h: OUT_H, data: rawRgba.toString("base64") };
     session.lastFrame = frameObj;
     session.ringBuffer.push(frameObj);
-    if (session.ringBuffer.length > 6) session.ringBuffer.shift();
+    if (session.ringBuffer.length > 4) session.ringBuffer.shift();
   } catch (_) {}
 }
 
@@ -63,14 +62,14 @@ async function getSession(uid) {
   await page.setViewport({ width: VIEW_W, height: VIEW_H });
 
   const cdp = await page.target().createCDPSession();
-  const session = { page, cdp, ringBuffer: [], lastFrame: null, frameId: 0, lastActive: Date.now(), settleTimer: null };
+  const session = { page, cdp, ringBuffer: [], lastFrame: null, frameId: 0, lastActive: Date.now() };
   sessions.set(uid, session);
 
   await cdp.send("Page.startScreencast", {
     format: "jpeg",
-    quality: 45,
-    maxWidth: FAST_W,
-    maxHeight: FAST_H,
+    quality: 68,
+    maxWidth: OUT_W,
+    maxHeight: OUT_H,
     everyNthFrame: 1,
   });
 
@@ -78,25 +77,21 @@ async function getSession(uid) {
     try {
       await cdp.send("Page.screencastFrameAck", { sessionId: event.sessionId });
       const rawRgba = await sharp(Buffer.from(event.data, "base64"))
-        .resize(FAST_W, FAST_H, { fit: "fill" })
+        .resize(OUT_W, OUT_H, { fit: "fill" })
         .ensureAlpha()
         .raw()
         .toBuffer();
 
       session.frameId += 1;
-      const frameObj = { id: session.frameId, w: FAST_W, h: FAST_H, data: rawRgba.toString("base64") };
+      const frameObj = { id: session.frameId, w: OUT_W, h: OUT_H, data: rawRgba.toString("base64") };
       session.lastFrame = frameObj;
       session.ringBuffer.push(frameObj);
-      if (session.ringBuffer.length > 6) session.ringBuffer.shift();
-
-      // Snap back to crisp 640x360 HD 350ms after motion/typing stops
-      if (session.settleTimer) clearTimeout(session.settleTimer);
-      session.settleTimer = setTimeout(() => captureSharpFrame(session), 350);
+      if (session.ringBuffer.length > 4) session.ringBuffer.shift();
     } catch (_) {}
   });
 
   await page.goto("https://google.com", { waitUntil: "domcontentloaded" }).catch(() => {});
-  await captureSharpFrame(session);
+  await captureFrame(session);
   return session;
 }
 
@@ -110,14 +105,13 @@ setInterval(async () => {
   }
 }, 30 * 1000);
 
-app.get("/", (req, res) => res.send("Roblox 6-Frame Batch Browser Online"));
+app.get("/", (req, res) => res.send("Roblox HD Cloud Browser Online"));
 
-// Bundles up to 6 queued frames into ONE HTTP response
 app.get("/frames", async (req, res) => {
   const uid = String(req.query.uid || "default");
   const s = await getSession(uid);
 
-  if (!s.lastFrame) await captureSharpFrame(s);
+  if (!s.lastFrame) await captureFrame(s);
   const batch = s.ringBuffer.splice(0, s.ringBuffer.length);
   res.json({ url: s.page.url(), frames: batch });
 });
@@ -148,4 +142,4 @@ app.post("/input", async (req, res) => {
 });
 
 const PORT = process.env.PORT || 10000;
-app.listen(PORT, () => console.log(`6-Frame Batch Browser running on port ${PORT}`));
+app.listen(PORT, () => console.log(`HD Cloud Browser running on port ${PORT}`));
